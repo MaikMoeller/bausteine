@@ -217,7 +217,7 @@ describe("zoom and rotation", () => {
     expect(viewer?.state().zoom).toBe(4);
   });
 
-  it("fits the whole page and goes to its top", async () => {
+  it("fits the whole page and puts it in the middle of the area, also without padding", async () => {
     await open();
     const area = q(".pdf-viewer-area");
     if (!area) throw new Error("no area");
@@ -226,12 +226,33 @@ describe("zoom and rotation", () => {
     Object.defineProperty(area, "clientHeight", { value: 700 });
     host.querySelectorAll<HTMLElement>(".pdf-viewer-page").forEach((page, index) => {
       Object.defineProperty(page, "offsetTop", { value: 1000 * index });
+      // As high as the zoomed page will stand: the area's height less 20 px, so 10 px stay above and below
+      Object.defineProperty(page, "offsetHeight", { value: 680 });
     });
     viewer?.goToPage(2);
     button("Fit page")?.click();
     // 800 wide, an upright page of 600 × 800 stands 1067 high; 700 of it fit
     expect(viewer?.state().zoom).toBeCloseTo(700 / ((800 * 800) / 600), 5);
-    expect(area.scrollTop).toBe(1000 - 8);
+    expect(area.scrollTop).toBe(1000 - 10);
+    expect(viewer?.state().page).toBe(2);
+  });
+
+  it("puts a page higher than the area at its top when fitting it, as a long receipt at the smallest zoom", async () => {
+    const receipt = { width: 80, height: 2000 };
+    await open({ source: source({ info: vi.fn(async () => ({ pages: 3, sizes: [receipt, receipt, receipt] })) }) });
+    const area = q(".pdf-viewer-area");
+    if (!area) throw new Error("no area");
+    Object.defineProperty(area, "clientWidth", { value: 800 });
+    Object.defineProperty(area, "clientHeight", { value: 700 });
+    host.querySelectorAll<HTMLElement>(".pdf-viewer-page").forEach((page, index) => {
+      Object.defineProperty(page, "offsetTop", { value: 6000 * index });
+      // 800 wide, the receipt stands 20000 high at zoom 1; even at the smallest zoom far higher than 700
+      Object.defineProperty(page, "offsetHeight", { value: 5000 });
+    });
+    viewer?.goToPage(2);
+    button("Fit page")?.click();
+    // Its head in view, not 2150 px of it scrolled away above the area
+    expect(area.scrollTop).toBe(6000);
     expect(viewer?.state().page).toBe(2);
   });
 
@@ -409,6 +430,20 @@ describe("errors", () => {
     });
     expect(q(".pdf-viewer-error button")).toBeNull();
     expect(q<HTMLAnchorElement>(".pdf-viewer-error a")?.textContent).toBe("Download the file");
+  });
+
+  it("keeps only the download in the toolbar while there are no pages, and brings the rest back with them", async () => {
+    const info = vi.fn().mockRejectedValueOnce(new Error("503")).mockResolvedValueOnce(INFO);
+    await open({ source: source({ info }), download: { url: "/files/7" }, print: true });
+    const shown = () =>
+      [...host.querySelectorAll<HTMLElement>(".pdf-viewer-toolbar button, .pdf-viewer-toolbar a, .pdf-viewer-toolbar input")]
+        .filter((e) => !e.closest("[hidden]"))
+        .map((e) => e.getAttribute("aria-label"));
+    expect(shown()).toEqual(["Download"]);
+    q<HTMLButtonElement>(".pdf-viewer-error button")?.click();
+    await settle();
+    expect(shown()).toContain("Page");
+    expect(shown()).toContain("Print");
   });
 
   it("Angriff: a reason with markup stays text", async () => {
