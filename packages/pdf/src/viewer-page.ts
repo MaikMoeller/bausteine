@@ -1,6 +1,6 @@
 /*
  * One page of the viewer: a box in the proportions of the page as it stands turned, and in it the sheet that turns,
- * with the image, the text layer and the marks. Image and text load once the viewer calls `load`, when the page comes
+ * with the image, the text layer and the marks. Image and text load once the viewer calls `load` or `setNear`, when the page comes
  * near the visible area.
  */
 import { create, setStyles } from "./dom.ts";
@@ -36,6 +36,12 @@ export interface ViewerPage {
   setWidth: (width: number | null) => void;
   setRotation: (rotation: Rotation) => void;
   load: () => void;
+  /**
+   * Whether the page is near the visible area. Only then does its image follow zoom and width: otherwise a zoom step
+   * would load every page of a long document anew, and the visible ones would wait behind them. A page that comes near
+   * loads, and takes the width that holds by then.
+   */
+  setNear: (near: boolean) => void;
   setHighlights: (highlights: Highlight[]) => void;
   wordAt: (target: unknown) => Word | null;
   /** Scrolls the first box into the middle of the view; false when none lies on the page */
@@ -58,6 +64,18 @@ function image(options: PageOptions, width: number | null, onFail: () => void): 
   return img;
 }
 
+/** Scrolls a stand-in at the first box into the middle; turned with the sheet, the browser works out where it stands */
+function reveal(doc: Pick<Document, "createElement">, layer: HTMLElement, size: PageSize, boxes: Box[]): boolean {
+  const styles = boxes.map((box) => boxStyle(box, size)).find((found) => found !== null);
+  if (!styles) return false;
+  const spot = create(doc, "div", "pdf-viewer-spot");
+  setStyles(spot, styles);
+  layer.append(spot);
+  spot.scrollIntoView({ block: "center", inline: "nearest" });
+  spot.remove();
+  return true;
+}
+
 export function createPage(options: PageOptions): ViewerPage {
   const { doc, number, size, labels } = options;
   const element = create(doc, "div", "pdf-viewer-page");
@@ -70,6 +88,7 @@ export function createPage(options: PageOptions): ViewerPage {
   let img: HTMLImageElement | null = null;
   let text: TextLayer | null = null;
   let loaded = false;
+  let near = false;
   let broken = false;
 
   const layout = () => {
@@ -83,7 +102,7 @@ export function createPage(options: PageOptions): ViewerPage {
       ["width", isSideways(turn) ? `${upright * 100}%` : "100%"],
       ["transform", `translate(-50%, -50%) rotate(${turn}deg)`],
     ]);
-    if (img) img.sizes = width === null ? FALLBACK_SIZES : `${Math.ceil(imageDisplayWidth(width, size, turn))}px`;
+    if (img && near) img.sizes = width === null ? FALLBACK_SIZES : `${Math.ceil(imageDisplayWidth(width, size, turn))}px`;
   };
 
   const fail = () => {
@@ -121,6 +140,13 @@ export function createPage(options: PageOptions): ViewerPage {
       .catch(options.onError);
   };
 
+  function load() {
+    if (loaded) return;
+    loaded = true;
+    showImage();
+    loadText();
+  }
+
   sheet.append(highlights.element);
   layout();
   return {
@@ -135,24 +161,15 @@ export function createPage(options: PageOptions): ViewerPage {
       rotation = next;
       layout();
     },
-    load: () => {
-      if (loaded) return;
-      loaded = true;
-      showImage();
-      loadText();
+    load,
+    setNear: (next) => {
+      near = next;
+      if (!near) return;
+      load();
+      layout();
     },
     setHighlights: highlights.set,
     wordAt: (target) => text?.wordAt(target) ?? null,
-    reveal: (boxes) => {
-      const styles = boxes.map((box) => boxStyle(box, size)).find((found) => found !== null);
-      if (!styles) return false;
-      // A stand-in at the place, turned with the sheet: the browser works out where it stands
-      const spot = create(doc, "div", "pdf-viewer-spot");
-      setStyles(spot, styles);
-      highlights.element.append(spot);
-      spot.scrollIntoView({ block: "center", inline: "nearest" });
-      spot.remove();
-      return true;
-    },
+    reveal: (boxes) => reveal(doc, highlights.element, size, boxes),
   };
 }
