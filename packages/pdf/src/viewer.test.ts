@@ -357,14 +357,30 @@ describe("search", () => {
     expect(q(".pdf-viewer-search-status")?.textContent).toBe("1 of 2");
   });
 
-  it("scrolls the place of a mark into the middle, turned with its page", async () => {
+  it("scrolls the place of a mark into the middle of the area, turned with its page, and only the area", async () => {
+    const intoView = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
     const spots: { page: string | undefined; top: string; left: string }[] = [];
-    vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(function (this: HTMLElement) {
-      spots.push({ page: this.closest<HTMLElement>(".pdf-viewer-page")?.dataset.page, top: this.style.top, left: this.style.left });
+    const rect = (left: number, top: number, width: number, height: number) =>
+      ({ left, top, width, height, right: left + width, bottom: top + height, x: left, y: top, toJSON: () => ({}) }) as DOMRect;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("pdf-viewer-area")) return rect(0, 100, 500, 400);
+      if (this.classList.contains("pdf-viewer-spot")) {
+        spots.push({ page: this.closest<HTMLElement>(".pdf-viewer-page")?.dataset.page, top: this.style.top, left: this.style.left });
+        // Below the area and past its right edge
+        return rect(520, 900, 30, 10);
+      }
+      return rect(0, 0, 0, 0);
     });
     await open();
+    const area = q(".pdf-viewer-area");
+    if (!area) throw new Error("no area");
     viewer?.show({ page: 2, boxes: [{ x: 300, y: 400, width: 60, height: 12 }] });
     expect(spots).toEqual([{ page: "2", top: "50%", left: "50%" }]);
+    // The middle of the spot (905) to the middle of the area (300), and its right edge (550) into it (500)
+    expect(area.scrollTop).toBe(605);
+    expect(area.scrollLeft).toBe(50);
+    // scrollIntoView would also scroll the page around the viewer, and with it the form someone types in
+    expect(intoView).not.toHaveBeenCalled();
     // The stand-in goes again; a mark without a box on the page goes to the page instead
     expect(q(".pdf-viewer-spot")).toBeNull();
     viewer?.show({ page: 3, boxes: [] });
@@ -549,5 +565,116 @@ describe("a card without the download", () => {
     expect(q(".pdf-viewer-error")?.textContent).toContain("The file is missing.");
     expect(q(".pdf-viewer-error a")).toBeNull();
     expect(q(".pdf-viewer-error button")).toBeNull();
+  });
+});
+
+describe("the app's layer on each page", () => {
+  it("hands each page a layer in its sheet, so what the app puts there turns and zooms along, and takes it back at the end", async () => {
+    const cleanups: number[] = [];
+    const overlay = vi.fn((page: number, element: HTMLElement, _size: { width: number; height: number }) => {
+      const label = document.createElement("button");
+      label.textContent = `Mark on ${page}`;
+      element.append(label);
+      return () => cleanups.push(page);
+    });
+    await open({ pageOverlay: overlay });
+    expect(overlay).toHaveBeenCalledTimes(3);
+    // With the size of the page in points, as the boxes of words and marks
+    expect(overlay).toHaveBeenLastCalledWith(3, expect.anything(), { width: 800, height: 600 });
+    for (const page of [1, 2, 3]) {
+      const layer = q(`[data-page='${page}'] .pdf-viewer-sheet > .pdf-viewer-overlay`);
+      expect(layer?.textContent).toBe(`Mark on ${page}`);
+      // Over the text and the marks, without taking their clicks: only what the app puts there takes them
+      expect(layer?.style.pointerEvents).toBe("none");
+      expect(layer?.style.userSelect).toBe("none");
+      expect(layer?.previousElementSibling?.classList.contains("pdf-highlight-layer")).toBe(true);
+    }
+    viewer?.destroy();
+    expect(cleanups).toEqual([1, 2, 3]);
+  });
+
+  it("hands no layer before the pages are there, and none for a document that cannot be read", async () => {
+    const overlay = vi.fn();
+    await open({ source: source({ info: async () => Promise.reject(new Error("password")) }), pageOverlay: overlay });
+    expect(overlay).not.toHaveBeenCalled();
+    expect(q(".pdf-viewer-overlay")).toBeNull();
+  });
+
+  it("gives an error in the app's code to onError and builds the other pages and their layers", async () => {
+    const onError = vi.fn();
+    const taken: number[] = [];
+    const broken = new Error("layer 2");
+    const gone = new Error("cleanup 1");
+    await open({
+      onError,
+      pageOverlay: (page, element) => {
+        if (page === 2) throw broken;
+        element.append(document.createElement("i"));
+        return () => {
+          taken.push(page);
+          if (page === 1) throw gone;
+        };
+      },
+    });
+    expect(onError).toHaveBeenCalledWith(broken);
+    expect(host.querySelectorAll(".pdf-viewer-page")).toHaveLength(3);
+    expect(q(".pdf-viewer-error")).toBeNull();
+    expect(q("[data-page='3'] .pdf-viewer-overlay i")).not.toBeNull();
+    viewer?.destroy();
+    // The cleanup after the one that threw still runs, and the viewer still goes
+    expect(taken).toEqual([1, 3]);
+    expect(onError).toHaveBeenLastCalledWith(gone);
+    expect(host.children).toHaveLength(0);
+  });
+
+  it("keeps the layer when the image of the page fails, and the word clicks go on under it", async () => {
+    const onWordClick = vi.fn();
+    await open({ pageOverlay: (_page, element) => element.append(document.createElement("i")), onWordClick });
+    q(".pdf-viewer-image")?.dispatchEvent(new Event("error"));
+    expect(q("[data-page='1'] .pdf-viewer-overlay i")).not.toBeNull();
+    q("[data-page='2'] .pdf-text-word")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    expect(onWordClick).toHaveBeenCalledWith(expect.objectContaining({ text: "Total" }), 2);
+  });
+});
+
+describe("going", () => {
+  it("goes all the same when the app's onError throws on an error of its own cleanup", async () => {
+    await open({
+      pageOverlay: () => () => {
+        throw new Error("cleanup");
+      },
+      onError: (error) => {
+        throw error;
+      },
+    });
+    expect(() => viewer?.destroy()).toThrow("cleanup");
+    expect(q(".pdf-viewer")).toBeNull();
+  });
+});
+
+describe("narrow", () => {
+  it("lays the toolbar out for a narrow column when the app asks, also where no container query reaches", async () => {
+    await open({ narrow: true });
+    expect(q(".pdf-viewer")?.classList.contains("pdf-viewer-narrow")).toBe(true);
+  });
+
+  it("leaves it to the container query by default", async () => {
+    await open();
+    expect(q(".pdf-viewer")?.classList.contains("pdf-viewer-narrow")).toBe(false);
+  });
+});
+
+describe("a document of one page", () => {
+  it("leaves out the paging, which has nothing to do, and keeps zoom, rotation and the rest", async () => {
+    await open({ source: source({ info: async () => ({ pages: 1, sizes: [{ width: 600, height: 800 }] }) }) });
+    const shown = (label: string) => {
+      const element = button(label) ?? q(`[aria-label^="${label}"]`);
+      return Boolean(element) && !element?.closest("[hidden]");
+    };
+    expect(shown("Page")).toBe(false);
+    expect(shown("Next page")).toBe(false);
+    expect(shown("Zoom in")).toBe(true);
+    expect(shown("Rotate")).toBe(true);
+    expect(shown("Search in document")).toBe(true);
   });
 });
