@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PageText, PdfInfo, SearchResult } from "./types.ts";
 import { createPdfViewer, type PdfViewer, type PdfViewerOptions, type PdfViewerSource } from "./viewer.ts";
@@ -676,5 +677,102 @@ describe("a document of one page", () => {
     expect(shown("Zoom in")).toBe(true);
     expect(shown("Rotate")).toBe(true);
     expect(shown("Search in document")).toBe(true);
+  });
+});
+
+describe("the download only on the card", () => {
+  it("leaves the download out of the toolbar with toolbar: false, and keeps it on the card", async () => {
+    await open({
+      source: source({ info: async () => Promise.reject(new Error("password")) }),
+      describeError: () => ({ message: "The PDF is locked.", retry: false }),
+      download: { url: "/files/7", toolbar: false },
+    });
+    expect(q(".pdf-viewer-toolbar a")).toBeNull();
+    expect(q<HTMLAnchorElement>(".pdf-viewer-error a")?.getAttribute("href")).toContain("/files/7");
+    // Print alone has nothing to do without pages: no empty group in the toolbar
+    expect(q(".pdf-viewer-files")?.hidden).toBe(true);
+  });
+});
+
+describe("the search behind a button in a narrow toolbar", () => {
+  const toggle = () => q<HTMLButtonElement>(".pdf-viewer-search-toggle");
+  const form = () => q<HTMLFormElement>(".pdf-viewer-search");
+  const field = () => q<HTMLInputElement>(".pdf-viewer-search-field");
+
+  it("opens the field with the button and puts the focus there", async () => {
+    await open({ narrow: true });
+    expect(toggle()?.getAttribute("aria-label")).toBe("Search in document");
+    expect(toggle()?.getAttribute("aria-expanded")).toBe("false");
+    expect(form()?.hasAttribute("data-open")).toBe(false);
+    toggle()?.click();
+    expect(form()?.hasAttribute("data-open")).toBe(true);
+    expect(toggle()?.getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement).toBe(field());
+  });
+
+  it("closes again with Escape in the empty field, and gives the focus back to the button", async () => {
+    await open({ narrow: true });
+    toggle()?.click();
+    press(field(), "Escape");
+    expect(form()?.hasAttribute("data-open")).toBe(false);
+    expect(document.activeElement).toBe(toggle());
+  });
+
+  /** With the stylesheet of the viewer, which shows either the button or the field */
+  async function withStyles(test: () => Promise<void>) {
+    const style = document.createElement("style");
+    style.textContent = readFileSync(`${import.meta.dirname}/viewer.css`, "utf8");
+    document.head.append(style);
+    try {
+      await test();
+    } finally {
+      style.remove();
+    }
+  }
+
+  it("closes with Escape also under the styles of the viewer, where the open search hides the button", () =>
+    withStyles(async () => {
+      await open({ narrow: true });
+      toggle()?.click();
+      press(field(), "Escape");
+      expect(form()?.hasAttribute("data-open")).toBe(false);
+      expect(document.activeElement).toBe(toggle());
+    }));
+
+  it("ends a standing search on Escape in a field emptied by hand, so it stays closed when the page changes", async () => {
+    await open({ narrow: true });
+    await viewer?.search("total");
+    await settle();
+    field()?.focus();
+    // Deleted with Backspace: the field fires no search event, the search still stands
+    (field() as HTMLInputElement).value = "";
+    press(field(), "Escape");
+    await settle();
+    // A later state of the toolbar that leaves the focus where it is, as scrolling to another page
+    viewer?.goToPage(3);
+    await settle();
+    expect(form()?.hasAttribute("data-open")).toBe(false);
+    expect(toggle()?.getAttribute("aria-expanded")).toBe("false");
+    // The open search hides the button: it would hold the focus out of sight
+    expect(document.activeElement).toBe(toggle());
+    expect(q(".pdf-viewer-search-status")?.textContent).toBe("");
+  });
+
+  it("keeps the focus in the field on Escape in a wide toolbar, where the button never shows", () =>
+    withStyles(async () => {
+      await open();
+      field()?.focus();
+      press(field(), "Escape");
+      expect(getComputedStyle(field() as HTMLElement).display).not.toBe("none");
+      expect(document.activeElement).toBe(field());
+    }));
+
+  it("keeps the field open while a search stands, and opens it for a search the app starts", async () => {
+    await open({ narrow: true });
+    await viewer?.search("total");
+    expect(form()?.hasAttribute("data-open")).toBe(true);
+    press(field(), "Escape");
+    // Escape with words in the field leaves the clearing to the field itself
+    expect(form()?.hasAttribute("data-open")).toBe(true);
   });
 });
