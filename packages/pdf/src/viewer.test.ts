@@ -765,12 +765,12 @@ describe("the paging and fit page in a narrow toolbar", () => {
 });
 
 describe("a narrow toolbar keeps one row", () => {
-  /** Every part 50 pixels wide in the row, as happy-dom lays nothing out; fit page is not shown when narrow */
+  /** Every part 50 pixels wide in the row and behind „More“, as happy-dom lays nothing out; fit page is not shown when narrow */
   function partsOf50() {
     vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
-      const inRow = this.parentElement?.classList.contains("pdf-viewer-toolbar");
+      const inToolbar = this.parentElement?.matches(".pdf-viewer-toolbar, .pdf-viewer-more-panel");
       const narrowHidden = this.classList.contains("pdf-viewer-fit") || this.hidden;
-      return inRow && !narrowHidden ? 50 : 0;
+      return inToolbar && !narrowHidden ? 50 : 0;
     });
   }
   const row = () =>
@@ -821,21 +821,69 @@ describe("a narrow toolbar keeps one row", () => {
 
   /** An observer whose toolbar width the test sets later, as a window that is resized */
   function resizable() {
-    const reports: ((width: number) => void)[] = [];
+    const reports = new Map<Element, (width: number) => void>();
     vi.stubGlobal(
       "ResizeObserver",
       class {
         constructor(private readonly report: (entries: { target: Element; contentRect: { width: number } }[]) => void) {}
         observe(target: Element) {
-          if (target.classList.contains("pdf-viewer-toolbar")) reports.push((width) => this.report([{ target, contentRect: { width } }]));
+          reports.set(target, (width) => this.report([{ target, contentRect: { width } }]));
         }
         disconnect() {}
       },
     );
-    return (width: number) => {
-      for (const report of reports) report(width);
+    return (width: number, target = q(".pdf-viewer-toolbar")) => {
+      if (target) reports.get(target)?.(width);
     };
   }
+
+  it("removes an empty More when the app hides its button with CSS", async () => {
+    partsOf50();
+    const own = document.createElement("button");
+    const report = resizable();
+    Object.defineProperty(own, "offsetWidth", { get: () => (getComputedStyle(own).display === "none" ? 0 : 100) });
+    own.setAttribute("aria-label", "Custom");
+    await open({ toolbar: ["rotate", "print", own] });
+    report(180);
+    expect(behindMore()).toEqual(["Custom"]);
+    own.style.display = "none";
+    report(0, own);
+    expect(button("More")?.hidden).toBe(true);
+    expect(behindMore()).toEqual([]);
+    own.style.removeProperty("display");
+    report(100, own);
+    expect(behindMore()).toEqual(["Custom"]);
+  });
+
+  it("keeps the contents of More inert only while it is closed", async () => {
+    partsOf50();
+    toolbarWidth(150);
+    await open({ toolbar: ["pages", "zoom", "rotate", "print"] });
+    const panel = q(".pdf-viewer-more-panel");
+    expect(panel?.inert).toBe(true);
+    button("More")?.click();
+    expect(panel?.inert).toBe(false);
+    press(button("Print"), "Escape");
+    expect(panel?.inert).toBe(true);
+  });
+
+  it.each(["first", "last"])("makes room when the %s app button grows and restores the row when it shrinks", async (position) => {
+    partsOf50();
+    const own = document.createElement("button");
+    const report = resizable();
+    let width = 50;
+    Object.defineProperty(own, "offsetWidth", { get: () => width });
+    own.setAttribute("aria-label", "Custom");
+    await open({ toolbar: position === "first" ? [own, "rotate", "print"] : ["rotate", "print", own] });
+    report(180);
+    expect(behindMore()).toEqual([]);
+    width = 100;
+    report(width, own);
+    expect(behindMore()).toEqual(position === "first" ? ["Rotate", "Print"] : ["Custom"]);
+    width = 50;
+    report(width, own);
+    expect(behindMore()).toEqual([]);
+  });
 
   it("does not count fit page, hidden in a narrow toolbar, after the toolbar was wide", async () => {
     partsOf50();
