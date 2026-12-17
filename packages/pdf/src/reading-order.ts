@@ -22,6 +22,8 @@ export interface ReadingBlock {
   rows: TableRow[];
   /** Indexed by the column number of each cell in rows. */
   columns: TextColumn[];
+  /** A second reading when the next block could also finish one column of this block. */
+  continuedColumn?: TextColumn;
 }
 
 type PageDetails = Omit<PageText, "lines">;
@@ -89,10 +91,17 @@ function spans(row: Row, neighbour?: Row): boolean {
   return neighbour.filter((cell) => line.start < cell.end && line.end > cell.start).length >= 2;
 }
 
+/** Left-, right- or centre-aligned in the writing direction. */
+function aligned(previous: Position, line: Position): boolean {
+  const left = previous.start - line.start;
+  const right = previous.end - line.end;
+  return hundredths(Math.min(Math.abs(left), Math.abs(right), Math.abs((left + right) / 2))) <= INDENT;
+}
+
 /** A column of the upper grid ends over two narrower cells of the lower one.
  * Walk the sorted rows together, including when the last row still has both columns. */
-function endsColumn(above: Row, row: Row, below: Row): boolean {
-  if (below.length < 2) return false;
+function alignedAbove(above: Row, row: Row, below: Row): Position | undefined {
+  if (below.length < 2) return;
   // Empty cells can leave two different grids with the same number of visible cells.
   let upper = 0;
   let lower = 0;
@@ -102,12 +111,29 @@ function endsColumn(above: Row, row: Row, below: Row): boolean {
     const previous = above[upper];
     if (!previous || previous.start >= line.end || (above[upper + 1]?.start ?? Infinity) < line.end) continue;
     if ((below[lower + 1]?.start ?? Infinity) >= line.end) continue;
-    // Left-, right- or centre-aligned with the previous line.
-    const left = previous.start - line.start;
-    const right = previous.end - line.end;
-    if (hundredths(Math.min(Math.abs(left), Math.abs(right), Math.abs((left + right) / 2))) <= INDENT) return true;
+    if (aligned(previous, line)) return previous;
   }
-  return false;
+}
+
+/** Compare sorted cells in one pass. Empty cells may skip starts. */
+function fitsGrid(row: Row, grid: Row): boolean {
+  let i = 0;
+  for (const cell of row) {
+    while (i < grid.length && !aligned(grid[i]!, cell)) i++;
+    if (i === grid.length) return false;
+    i++;
+  }
+  return true;
+}
+
+/** Require two consistent rows on each side. Filling gaps in the existing
+ * grid is not a change, and the first data row may have gaps of its own. */
+function changesGrid(above: Row, row: Row, below: Row, next?: Row): boolean {
+  if (!next || below.length <= row.length || above.length !== row.length) return false;
+  if (!fitsGrid(row, above) || !fitsGrid(next, below)) return false;
+  // A date can happen to end at the right edge of a label. Both upper rows
+  // must fit the lower grid for this to be a table with previously empty cells.
+  return !fitsGrid(row, below) || !fitsGrid(above, below);
 }
 
 /** Split before assigning columns so a narrow column in the next table cannot cut through a name above it. */
@@ -128,28 +154,34 @@ function* splitRows(rows: Row[]) {
   // A column may continue for several lines after all other columns have ended.
   // Remember the grid only until a break or a heading.
   let hasColumns = false;
-  const headings: boolean[] = [];
+  let start = 0;
+  let previousHeading = false;
   for (const [i, row] of rows.entries()) {
     const above = gaps[i] ? undefined : rows[i - 1];
     const below = gaps[i + 1] ? undefined : rows[i + 1];
     if (!above) hasColumns = false;
-    // A little extra space is enough if the next grid also splits an existing column.
-    if (hasColumns && above && below && distances[i + 1]! > distances[i]! + rounding && endsColumn(above, row, below)) {
-      gaps[i + 1] = true;
+    let continuation: { previous: Position; line: Line } | undefined;
+    if (hasColumns && above && below) {
+      const extra = distances[i + 1]! - distances[i]!;
+      if (extra > rounding) {
+        if (alignedAbove(above, row, below)) gaps[i + 1] = true;
+      } else if (Math.abs(extra) <= rounding) {
+        if (row.length === 1) {
+          const previous = alignedAbove(above, row, below);
+          if (previous) continuation = { previous, line: row[0].line };
+        } else if (!gaps[i + 2] && changesGrid(above, row, below, rows[i + 2])) gaps[i + 1] = true;
+      }
     }
     const heading = spans(row, above) || (!gaps[i + 1] && spans(row, below));
-    headings.push(heading);
+    if (i > 0 && (gaps[i] || previousHeading || heading)) {
+      yield { rows: rows.slice(start, i), continuation };
+      start = i;
+    }
+    previousHeading = heading;
     if (heading) hasColumns = false;
     else if (row.length > 1) hasColumns = true;
   }
-  let start = 0;
-  for (let i = 1; i < rows.length; i++) {
-    if (gaps[i] || headings[i - 1] || headings[i]) {
-      yield rows.slice(start, i);
-      start = i;
-    }
-  }
-  yield rows.slice(start);
+  yield { rows: rows.slice(start), continuation: undefined };
 }
 
 /** The common horizontal extent groups left-, right- and centre-aligned lines. A wide heading alone cannot bridge two columns. */
@@ -181,9 +213,9 @@ function* groups(lines: Line[]) {
     directions.set(line.rotation, cells);
   }
   for (const [rotation, cells] of directions) {
-    for (const rows of splitRows(groupRows(cells))) {
+    for (const { rows, continuation } of splitRows(groupRows(cells))) {
       assignColumns(rows.flat());
-      yield { rotation, rows };
+      yield { rotation, rows, continuation };
     }
   }
 }
@@ -205,7 +237,15 @@ function asColumns(rotation: LineRotation, rows: Row[]): TextColumn[] {
 
 /** Read across or down each block using its own column boundaries. */
 export function readingBlocks({ lines, ...details }: PageText): PageDetails & { blocks: ReadingBlock[] } {
-  const blocks = Array.from(groups(lines), ({ rotation, rows }) => ({ rotation, rows: asRows(rotation, rows), columns: asColumns(rotation, rows) }));
+  const blocks = Array.from(groups(lines), ({ rotation, rows, continuation }) => {
+    const columns = asColumns(rotation, rows);
+    const block: ReadingBlock = { rotation, rows: asRows(rotation, rows), columns };
+    if (continuation) {
+      const { previous, line } = continuation;
+      block.continuedColumn = { rotation, lines: [...columns[previous.column]!.lines, line] };
+    }
+    return block;
+  });
   return { ...details, blocks };
 }
 
@@ -226,17 +266,39 @@ function columnAt(boundaries: number[], start: number): number {
   return left;
 }
 
+/** Among labels starting before the cell ends, exactly one must reach past the
+ * cell's start. Keep the two furthest ends for each prefix, even for nested labels. */
+function matchByOverlap(labels: Position[], starts: number[]) {
+  let best = { column: -1, end: -Infinity, second: -Infinity };
+  const prefixes = labels.map((label, column) => {
+    const end = hundredths(label.end);
+    if (end > best.end) best = { column, end, second: best.end };
+    else if (end > best.second) best = { ...best, second: end };
+    return best;
+  });
+  return (cell: Position) => {
+    // Coordinates are integral hundredths. A shared edge is not an overlap.
+    const count = columnAt(starts, hundredths(cell.end) - 1);
+    const match = prefixes[count - 1];
+    const start = hundredths(cell.start);
+    if (match && match.end > start && match.second <= start) return match.column;
+  };
+}
+
 /** Align selected rows to a complete reference row in the same page coordinates.
  * The reference cells, in reading order, define the grid regardless of their block's column numbers. */
-export function alignTableRows(rows: readonly TableRow[], header: TableRow): TableRow[] {
-  const starts = header.cells.map(({ line }) => hundredths(position(line).start));
+export function alignTableRows(rows: readonly TableRow[], header: TableRow, options: { matchByOverlap?: boolean } = {}): TableRow[] {
+  const labels = header.cells.map(({ line }) => position(line));
+  const starts = labels.map(({ start }) => hundredths(start));
+  const overlap = options.matchByOverlap ? matchByOverlap(labels, starts) : undefined;
   // Allow indented labels, but never move a boundary past the midpoint of two close starts.
   const boundaries = starts.slice(1).map((start, i) => Math.max(start - INDENT, (starts[i]! + start) / 2));
   return rows.map((row) => {
     if (!starts.length || row.rotation !== header.rotation) return row;
     const cells: TableCell[] = [];
     for (const { line } of row.cells) {
-      const column = columnAt(boundaries, hundredths(position(line).start));
+      const cell = position(line);
+      const column = overlap?.(cell) ?? columnAt(boundaries, hundredths(cell.start));
       const last = cells.at(-1);
       if (last?.column === column) {
         for (const word of line.words) last.line.words.push(word);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { alignTableRows, type Line, type PageText, readingBlocks, tableRows, textColumns } from "./index.ts";
+import { type Line, type PageText, readingBlocks, tableRows, textColumns } from "./index.ts";
 import { textPdf } from "./testing/pdf.ts";
 import { closingReaders, source } from "./testing/readers.ts";
 
@@ -7,57 +7,6 @@ const reader = closingReaders();
 const text = (line: Line) => line.words.map((word) => word.text).join(" ");
 const cell = (x: number, y: number, text: string) => ({ x, y, text });
 const mm = (value: number) => (value * 72) / 25.4;
-
-describe("columns shared across blocks", () => {
-  it("respects close column starts and leaves other writing directions alone", () => {
-    const line = (x: number, y: number, text: string, rotation: Line["rotation"] = 0): Line => ({
-      rotation,
-      words: [{ x, y, width: 2, height: 10, text }],
-    });
-    const page: PageText = {
-      width: 100,
-      height: 100,
-      truncated: false,
-      lines: [line(10, 10, "A"), line(13, 10, "B"), line(10, 40, "a"), line(13, 40, "b"), line(50, 25, "C", 90)],
-    };
-    const { rows } = tableRows(page);
-    const aligned = alignTableRows(rows.slice(1), rows[0]!);
-    expect(aligned[0]!.cells.map(({ column }) => column)).toEqual([0, 1]);
-    expect(aligned[1]).toEqual(rows[2]);
-    expect(alignTableRows(rows, { rotation: 0, cells: [] })).toEqual(rows);
-  });
-
-  it.each([0, 90, 180, 270] as const)("keeps fragments and gaps under a complete header at %i degrees", async (rotate) => {
-    const x = [0, 70, 105, 150, 205, 235].map((offset) => 40.04 + mm(offset));
-    const header = ["Name", "Phone", "Contact", "Bank", "Amount", "Notes"].map((label, i) => cell(x[i]! + (i === 4 ? 4 : 0), 50, label));
-    const start = 50 + 16 + mm(8);
-    const gaps = [5, 8, 12, 16, 24];
-    const cells = gaps.flatMap((gap, i) => {
-      const y = start + i * 16;
-      // "Muster" is 33.62 pt wide in 11 pt Helvetica. Write the fragments out of order.
-      return [cell(x[0]! + 33.62 + gap, y, "GmbH"), cell(x[0]!, y, "Muster"), cell(x[4]!, y, "120.00"), cell(x[5]!, y, "Note")];
-    });
-    const page = await reader().pageText(source("grid", textPdf([{ lines: [], cells: [...header, ...cells], rotate, box: [0, 0, 950, 620] }])), 1);
-    const { rows } = tableRows(page);
-    const original = structuredClone(rows);
-    const data = rows.slice(1);
-    expect(data.at(-1)!.cells).toHaveLength(4);
-    const aligned = alignTableRows(data, rows[0]!);
-    expect(aligned.map((row) => row.rotation)).toEqual(gaps.map(() => rotate));
-    for (const row of aligned) {
-      expect(row.cells.map(({ column, line }) => [column, text(line)])).toEqual([
-        [0, "Muster GmbH"],
-        [4, "120.00"],
-        [5, "Note"],
-      ]);
-    }
-    const last = aligned.at(-1)!.cells[0]!.line;
-    expect(last.words[0]).toBe(data.at(-1)!.cells[0]!.line.words[0]);
-    expect(last.words[1]).toBe(data.at(-1)!.cells[1]!.line.words[0]);
-    expect(rows).toEqual(original);
-    expect(tableRows(page).rows).toEqual(original);
-  });
-});
 
 describe("a final line above a narrower table", () => {
   function letter(spacing: number, count: number, { city = true, firstAmount = true } = {}) {
@@ -79,6 +28,98 @@ describe("a final line above a narrower table", () => {
     }
     return address;
   }
+
+  function withHeader(count: number, city = true) {
+    const cells = letter(0, 0, { city });
+    // The table columns are 10, 60 and 25 mm wide.
+    const top = cells.at(-1)!.y;
+    for (let i = 0; i <= count; i++) {
+      const y = top + 7.24 * (i + 1);
+      cells.push(cell(40, y, i ? String(i) : "Pos"), cell(40 + mm(10), y, i ? "RE-1" : "Rechnung"), cell(40 + mm(70), y, i ? "120" : "Offen"));
+    }
+    return cells;
+  }
+
+  it.each([0, 90, 180, 270] as const)("offers a second reading at equal spacing with the table rotated %i degrees", async (rotate) => {
+    const read = reader();
+    for (const count of [1, 3]) {
+      const cells = withHeader(count);
+      const page = await read.pageText(source(String(count), textPdf([{ lines: [], cells, rotate }])), 1);
+      const original = structuredClone(page);
+      const { blocks } = readingBlocks(page);
+      expect(blocks.map(({ rows }) => rows.length)).toEqual([3, 1, count + 1]);
+      expect(blocks[0]!.columns[0]!.lines.map(text)).toEqual(["Beispiel GmbH", "Hafenweg 3", "20457"]);
+      const alternative = blocks[0]!.continuedColumn;
+      expect(alternative?.lines.map(text)).toEqual(["Beispiel GmbH", "Hafenweg 3", "20457", "Hamburg"]);
+      expect(alternative?.rotation).toBe(rotate);
+      expect(alternative?.lines.at(-1)).toBe(page.lines[6]);
+      expect(textColumns(page).columns).toEqual(blocks.flatMap((block) => block.columns));
+      expect(page).toEqual(original);
+    }
+  });
+
+  it.each(["Datum", "17.12.2026"])("separates the table below a short postcode next to %s", async (date) => {
+    const cells = withHeader(1, false);
+    // The date and the label below happen to end at the same position.
+    cells[5]!.text = date;
+    const page = await reader().pageText(source("short", textPdf([{ lines: [], cells }])), 1);
+    // A narrower typeface leaves the postcode short of the second label.
+    for (const word of page.lines[4]!.words) word.width = 25.57;
+    const { blocks } = readingBlocks(page);
+    expect(blocks.map(({ rows }) => rows.length)).toEqual([3, 2]);
+    expect(blocks[0]!.continuedColumn).toBeUndefined();
+  });
+
+  it.each([0, 1, 2])("keeps a table out of the address when column %i of the first data row is empty", async (column) => {
+    const cells = withHeader(1, false);
+    cells.splice(cells.length - 3 + column, 1);
+    const page = await reader().pageText(source("sparse-table", textPdf([{ lines: [], cells }])), 1);
+    const { blocks } = readingBlocks(page);
+    expect(blocks[0]!.columns[0]!.lines.map(text)).toEqual(["Beispiel GmbH", "Hafenweg 3", "20457"]);
+    expect(blocks[0]!.continuedColumn).toBeUndefined();
+    expect(blocks[1]!.rows[1]!.cells.map((cell) => cell.column)).toEqual([0, 1, 2].filter((i) => i !== column));
+  });
+
+  it("keeps right-aligned amounts in their column as an empty quantity column fills up", async () => {
+    // A digit in 11 pt Helvetica measures 6.116 pt. Align all amounts on the right.
+    const cells = ["5.00", "6.00", "10.00", "18.00"].flatMap((amount, i) => {
+      const y = 50 + 16 * i;
+      const quantity = i < 2 ? [] : [cell(140, y, String(i))];
+      return [cell(40, y, i % 2 ? "Ink" : "Paper"), ...quantity, cell(200 + (5 - amount.length) * 6.116, y, amount)];
+    });
+    const page = await reader().pageText(source("right-aligned", textPdf([{ lines: [], cells }])), 1);
+    expect(tableRows(page).rows.map(({ cells }) => cells.at(-1)!.column)).toEqual([2, 2, 2, 2]);
+  });
+
+  it.each(["right", "centre"])("keeps the table out of the address when its first amount is %s-aligned", async (alignment) => {
+    const cells = withHeader(1, false);
+    // The label "Offen" is 20.79 pt wider than the single digit beneath it.
+    cells.at(-1)!.text = "0";
+    cells.at(-1)!.x += alignment === "right" ? 20.79 : 20.79 / 2;
+    const page = await reader().pageText(source("right-aligned-header", textPdf([{ lines: [], cells }])), 1);
+    expect(readingBlocks(page).blocks[0]!.columns[0]!.lines.map(text)).toEqual(["Beispiel GmbH", "Hafenweg 3", "20457"]);
+  });
+
+  it("keeps a single grid when two sparse rows are followed by two complete rows", async () => {
+    const cells = withHeader(1, false);
+    for (const entry of cells.slice(0, 6)) if (entry.x > 40) entry.x = 40 + mm(70);
+    const page = await reader().pageText(source("sparse", textPdf([{ lines: [], cells }])), 1);
+    const { blocks } = readingBlocks(page);
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]!.continuedColumn).toBeUndefined();
+  });
+
+  it("does not offer a table value or a heading across both upper columns as a continuation", async () => {
+    const read = reader();
+    for (const city of [false, true]) {
+      const cells = letter(0, 2, { city });
+      if (city) cells[6]!.text = "A long heading across the two columns above";
+      const page = await read.pageText(source(String(city), textPdf([{ lines: [], cells }])), 1);
+      const { blocks } = readingBlocks(page);
+      expect(blocks[0]!.columns[0]!.lines.map(text)).toEqual(["Beispiel GmbH", "Hafenweg 3", "20457"]);
+      expect(blocks.every((block) => !block.continuedColumn)).toBe(true);
+    }
+  });
 
   it.each([0, 90, 180, 270] as const)("keeps the last line in its column at %i degrees", async (rotate) => {
     const cases = [0.1, 0.3, 0.6].flatMap((spacing) => [1, 2].map((count) => ({ spacing, count })));
