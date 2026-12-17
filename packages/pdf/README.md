@@ -25,9 +25,20 @@ const found = await reader.search(source, "total"); // { hits: [{ page, boxes: [
 ```
 
 Pages count from 1. All lengths are PDF points from the top-left corner of the page as it is displayed, after the page's
-own rotation. A line is what MuPDF reads as one line; table cells next to each other are separate lines. A line that runs
-diagonally (a watermark across the page) is left out: its box would cover the lines beneath it. A scan has no lines: OCR
-is the app's.
+own rotation. A line is what MuPDF reads as one line; table cells next to each other are separate lines. A scan has no
+lines. OCR is up to the app.
+
+Lines within 20° of horizontal or vertical stay in `lines`. Steeper deviations are treated as diagonal:
+a watermark's box would cover the selectable text beneath it. To check a name or stamp at any angle, read both
+`lines` and `diagonalLines`:
+
+```ts
+const page = await reader.pageText(source, 1, { includeDiagonal: true });
+```
+
+With this option, `page.diagonalLines` contains one string per diagonal line in the original case, with one space
+between words. A stamp at 15° appears in `lines`, one at 45° in `diagonalLines`. Both share the page's `maxWords`
+limit. Check `page.truncated` before treating a missing word as absent.
 
 The image of a page is a PNG, or a JPEG where that is clearly the smaller file (a scan, a photo, a page with a photo on
 it): `type` says which, as `image/png` or `image/jpeg`. A PNG is exact, so the reader writes both and takes the JPEG
