@@ -1,13 +1,15 @@
+import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { sha256Of } from "../dateispeicher.ts";
-import { neuerInhalt, testVerschluesselung, testZiel, vorbei } from "../testing/s3.ts";
-import { type Objekteintrag, objektspeicher } from "./index.ts";
+import { neuerInhalt, testZiel, vorbei } from "../testing/s3.ts";
+import { testVerschluesselung } from "../testing/verschluesselung.ts";
+import { objektspeicher } from "./index.ts";
 
 // Gegen einen echten S3-Dienst (Garage aus scripts/garage-test.sh); ohne TEST_S3_URL übersprungen
 const ziel = testZiel;
 
-async function alle(eintraege: AsyncIterable<Objekteintrag>): Promise<Objekteintrag[]> {
-  const liste: Objekteintrag[] = [];
+async function alle<T>(eintraege: AsyncIterable<T>): Promise<T[]> {
+  const liste: T[] = [];
   for await (const eintrag of eintraege) liste.push(eintrag);
   return liste;
 }
@@ -157,12 +159,16 @@ describe.skipIf(!ziel)("objektspeicher gegen S3", () => {
     expect(await speicher().versionierung()).toBe("aus");
   });
 
-  it("sagt mit einer Anfrage, ob unverschlüsselte oder verschlüsselte Objekte im Bucket liegen", async () => {
-    expect(await objektspeicher({ ...s3, bucket: "test-leer" }).inhalt()).toEqual({ unverschluesselt: false, verschluesselt: false });
+  it("sagt, ob unverschlüsselte Objekte im Bucket liegen und unter welchen Schlüsseln verschlüsselte", async () => {
+    expect(await objektspeicher({ ...s3, bucket: "test-leer" }).inhalt()).toEqual({ unverschluesselt: false, verschluesselt: [] });
     await speicher().speichern(neuerInhalt());
     expect((await speicher().inhalt()).unverschluesselt).toBe(true);
     await objektspeicher({ ...s3, verschluesselung: testVerschluesselung() }).speichern(neuerInhalt());
-    expect(await speicher().inhalt()).toEqual({ unverschluesselt: true, verschluesselt: true });
+    await objektspeicher({ ...s3, verschluesselung: testVerschluesselung(undefined, "t2") }).speichern(neuerInhalt());
+    const { unverschluesselt, verschluesselt } = await speicher().inhalt();
+    expect(unverschluesselt).toBe(true);
+    expect(verschluesselt).toEqual(expect.arrayContaining(["t1", "t2"]));
+    expect(verschluesselt).toEqual([...verschluesselt].sort());
   });
 
   it("geht auch mit der Adressierung über den Host (<bucket>.<host>)", async () => {
@@ -181,7 +187,7 @@ describe.skipIf(!ziel)("objektspeicher gegen S3", () => {
       const inhalt = neuerInhalt("Rechnung an Erika Mustermann");
       const hash = await geheim().speichern(inhalt);
       const name = geheim().name(hash);
-      expect(name).toMatch(/^enc\/t1\/[0-9a-f]{64}$/);
+      expect(name).toMatch(/^enc\/t1\/([0-9a-f]{2})\/\1[0-9a-f]{62}$/);
       expect(name).not.toContain(hash);
       const roh = (await vorbei(s3, name)) as Uint8Array;
       expect(Buffer.from(roh).includes(Buffer.from("Erika"))).toBe(false);
@@ -238,7 +244,28 @@ describe.skipIf(!ziel)("objektspeicher gegen S3", () => {
     it("Angriff: auch verschlüsselt lassen sich Namen außerhalb von enc/<name> weder nachsehen noch entfernen", async () => {
       const klar = await speicher().speichern(neuerInhalt());
       const hash = await geheim().speichern(neuerInhalt());
-      const falsche = [speicher().name(klar), `enc/../${speicher().name(klar)}`, "enc/", "enc/t1//x", `${geheim().name(hash)}.tmp`, "gobd-kern-zugang"];
+      const anderer = objektspeicher({ ...s3, verschluesselung: testVerschluesselung(undefined, "t2") });
+      const zweiter = anderer.name(sha256Of(neuerInhalt()));
+      const hmac = geheim().name(hash).slice(-64);
+      const fach = hmac.slice(0, 2);
+      const falsche = [
+        speicher().name(klar),
+        `enc/../${speicher().name(klar)}`,
+        "enc/",
+        "enc/t1",
+        "enc/t1//x",
+        "enc/t1/authorized_keys",
+        `enc/t1/fach/${hmac}`,
+        `enc/t1/${hmac}`,
+        `enc/t1/${fach === "00" ? "11" : "00"}/${hmac}`,
+        `enc/t1/${fach}//${hmac}`,
+        `enc/t1/${fach}/../${fach}/${hmac}`,
+        `enc/${fach}/${hmac}`,
+        `${geheim().name(hash)}.tmp`,
+        zweiter,
+        `enc/t1/../${zweiter.slice("enc/".length)}`,
+        "gobd-kern-zugang",
+      ];
       for (const name of falsche) {
         await expect(geheim().objektEntfernen(name), name).rejects.toThrow("Ungültiger Name");
         await expect(geheim().nachsehen(name), name).rejects.toThrow("Ungültiger Name");
@@ -246,11 +273,54 @@ describe.skipIf(!ziel)("objektspeicher gegen S3", () => {
       expect(await speicher().pruefen(klar)).toBe("ok");
     });
 
-    it("lehnt einen Namen aus der Verschlüsselung ab, der den Bucket verlassen oder ein Schema kreuzen könnte", async () => {
-      for (const falsch of ["../ab", "a//b", "a/", "", "a b", "ä"]) {
+    it("lehnt einen Namen oder eine Kennung aus der Verschlüsselung ab, die den Bucket verlassen oder ein Schema kreuzen könnten", async () => {
+      for (const falsch of ["../ab", "a//b", "a/", "", "a b", "ä", "fach", "C".repeat(64), `ab/${"c".repeat(64)}`]) {
         const speicherMit = objektspeicher({ ...s3, verschluesselung: { ...schluessel, name: () => falsch } });
         await expect(speicherMit.speichern(neuerInhalt()), falsch).rejects.toThrow("Ungültiger Name");
       }
+      for (const id of ["..", "a/b", "", "a b", "ä", "T1"]) {
+        const speicherMit = objektspeicher({ ...s3, verschluesselung: { ...schluessel, id } });
+        await expect(speicherMit.speichern(neuerInhalt()), id).rejects.toThrow("Ungültige Kennung");
+      }
+    });
+
+    it("mit einem falschen Schlüssel (andere Kennung) meldet sich ein Objekt wie ein beschädigtes; unter dem eigenen fehlt ein fehlendes", async () => {
+      const hash = await geheim().speichern(neuerInhalt());
+      // Eine Kennung, unter der in diesem Bucket noch nichts liegt
+      const falsch = objektspeicher({
+        ...s3,
+        bezeichnung: "Belegdatei",
+        verschluesselung: testVerschluesselung(undefined, `f${randomBytes(6).toString("hex")}`),
+      });
+      const fehler = await falsch.laden(hash).then(
+        () => undefined,
+        (error: unknown) => error as Error & { code?: string },
+      );
+      expect(fehler?.message).toBe(`Belegdatei ${hash} ist beschädigt`);
+      expect(fehler?.code).toBeUndefined();
+      expect(await falsch.pruefen(hash)).toBe("beschädigt");
+      const weg = sha256Of(neuerInhalt());
+      expect(await geheim().pruefen(weg)).toBe("fehlt");
+      await expect(geheim().laden(weg)).rejects.toMatchObject({ code: "ENOENT" });
+    });
+
+    it("unverschlüsselt fehlt ein fehlendes Objekt weiter, auch wenn im Bucket verschlüsselte liegen", async () => {
+      await geheim().speichern(neuerInhalt());
+      const weg = sha256Of(neuerInhalt());
+      await expect(speicher().laden(weg)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await speicher().pruefen(weg)).toBe("fehlt");
+    });
+
+    it("trennt die Schlüssel: Objekte eines anderen listet, sieht und entfernt dieser Speicher nicht", async () => {
+      const anderer = objektspeicher({ ...s3, verschluesselung: testVerschluesselung(undefined, "t2") });
+      const fremd = await anderer.speichern(neuerInhalt());
+      const eigen = await geheim().speichern(neuerInhalt());
+      const liste = await alle(geheim().auflisten());
+      expect(liste.some((eintrag) => eintrag.name === geheim().name(eigen))).toBe(true);
+      expect(liste.every((eintrag) => eintrag.name.startsWith("enc/t1/"))).toBe(true);
+      await expect(geheim().objektEntfernen(anderer.name(fremd))).rejects.toThrow("Ungültiger Name");
+      await expect(geheim().nachsehen(anderer.name(fremd))).rejects.toThrow("Ungültiger Name");
+      expect(await anderer.pruefen(fremd)).toBe("ok");
     });
   });
 });

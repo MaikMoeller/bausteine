@@ -1,11 +1,11 @@
 import { pruefenAlleMit } from "../pruefen-alle.ts";
 import { auflisten, inhalt, nachsehen, versionierung, zugangPruefen } from "./bucket.ts";
-import { laden, loeschen, pruefen, speichern } from "./dateien.ts";
+import { laden, loeschen, pruefen, rohLaden, rohSpeichern, speichern } from "./dateien.ts";
 import { kontext } from "./kontext.ts";
 import type { Objektspeicher, ObjektspeicherOptionen } from "./typen.ts";
 
 export type { S3Fehler, S3Ziel } from "./anfrage.ts";
-export { VERSCHLUESSELT } from "./kontext.ts";
+export { VERSCHLUESSELT } from "../schema.ts";
 export type { Zugang } from "./signatur.ts";
 export type { Objekteintrag, Objektspeicher, ObjektspeicherOptionen, Verschluesselung } from "./typen.ts";
 
@@ -21,6 +21,8 @@ export function objektspeicher(optionen: ObjektspeicherOptionen): Objektspeicher
     name: k.name,
     speichern: (bytes) => speichern(k, bytes),
     laden: (sha256) => laden(k, sha256),
+    rohLaden: (name) => rohLaden(k, name),
+    rohSpeichern: (name, roh) => rohSpeichern(k, name, roh),
     pruefen: pruefenEines,
     pruefenAlle: pruefenAlleMit(pruefenEines),
     entfernen: async (sha256) => loeschen(k, k.name(sha256), `${k.bezeichnung} ${sha256} entfernen`),

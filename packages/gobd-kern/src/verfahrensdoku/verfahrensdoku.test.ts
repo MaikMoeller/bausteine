@@ -140,17 +140,56 @@ describe("Textbausteine zum Kern", () => {
   });
 
   it("beschreibt Dateien in einem Objektspeicher statt im Dateisystem, verschlüsselt mit einem eigenen Absatz", () => {
-    const klar = kernAbschnitt("U", { versiegelt: [], dateien: true, objektspeicher: { verschluesselt: false } }).absaetze;
+    const klar = kernAbschnitt("U", { versiegelt: [], dateien: true, objektspeicher: true }).absaetze;
     expect(klar).toContain(KERN_TEXTE.dateienObjektspeicher);
     expect(klar).not.toContain(KERN_TEXTE.dateien);
     expect(klar).not.toContain(KERN_TEXTE.dateienVerschluesselt);
-    const geheim = kernAbschnitt("U", { versiegelt: [], dateien: true, objektspeicher: { verschluesselt: true } }).absaetze;
+    const geheim = kernAbschnitt("U", { versiegelt: [], dateien: true, objektspeicher: true, verschluesselt: true }).absaetze;
     expect(geheim.indexOf(KERN_TEXTE.dateienVerschluesselt)).toBe(geheim.indexOf(KERN_TEXTE.dateienObjektspeicher) + 1);
     expect(KERN_TEXTE.dateienObjektspeicher).toMatch(/Rz\. 110/);
     expect(KERN_TEXTE.dateienObjektspeicher).toMatch(/Versionierung, Object Lock/);
     expect(KERN_TEXTE.dateienVerschluesselt).toMatch(/Ohne den Schlüssel.*\(Rz\. 134\)/);
     expect(KERN_TEXTE.dateienObjektspeicher).not.toMatch(/unter ihrem SHA-256/);
-    expect(kernAbschnitt("U", { versiegelt: [], objektspeicher: { verschluesselt: true } }).absaetze).not.toContain(KERN_TEXTE.dateienObjektspeicher);
+    expect(kernAbschnitt("U", { versiegelt: [], objektspeicher: true, verschluesselt: true }).absaetze).not.toContain(KERN_TEXTE.dateienObjektspeicher);
+  });
+
+  it("verschlüsselt ist keine Umwandlung des Formats, belegt durch den SHA-256 der abgelegten Datei", () => {
+    expect(KERN_TEXTE.dateienVerschluesselt).toMatch(/keine Umwandlung in ein anderes Format \(Rz\. 131, 133 und 135\)/);
+    expect(KERN_TEXTE.dateienVerschluesselt).toMatch(/Byte für Byte der abgelegten, belegt durch ihren SHA-256 im Datensatz/);
+    // Ob die abgelegte Datei die empfangene ist, belegt das Paket nicht; das sagt die App selbst
+    expect(KERN_TEXTE.dateienVerschluesselt).not.toMatch(/empfangen|erzeugt|Ursprungsformat/);
+  });
+
+  // Der Absatz zu verschlüsselten Dateien (Rz. 134 und 135) gehört nur in die Doku einer App, die verschlüsselt
+  it.each([
+    ["Dateisystem", { dateien: true }],
+    ["Dateisystem, ausdrücklich unverschlüsselt", { dateien: true, verschluesselt: false }],
+    ["Bucket", { dateien: true, objektspeicher: true }],
+  ])("%s: kein Wort von Verschlüsselung, Schlüssel oder Umwandlung des Formats", (_, stand) => {
+    const absaetze = kernAbschnitt("U", { versiegelt: ["Belege"], ...stand }).absaetze;
+    expect(absaetze).not.toContain(KERN_TEXTE.dateienVerschluesselt);
+    expect(absaetze.join("\n")).not.toMatch(/Umwandlung|Rz\. 135|Ohne den Schlüssel/);
+  });
+
+  it.each([
+    ["Dateisystem", { dateien: true, verschluesselt: true }],
+    ["Bucket", { dateien: true, objektspeicher: true, verschluesselt: true }],
+  ])("%s verschlüsselt: der Absatz steht genau einmal da", (_, stand) => {
+    const absaetze = kernAbschnitt("U", { versiegelt: ["Belege"], ...stand }).absaetze;
+    expect(absaetze.filter((absatz) => absatz === KERN_TEXTE.dateienVerschluesselt)).toHaveLength(1);
+  });
+
+  it("beschreibt verschlüsselte Dateien im Dateisystem unter Namen, die den Hash nicht verraten", () => {
+    const geheim = kernAbschnitt("U", { versiegelt: [], dateien: true, verschluesselt: true }).absaetze;
+    expect(geheim).toContain(KERN_TEXTE.dateienImDateisystem);
+    expect(geheim).not.toContain(KERN_TEXTE.dateien);
+    expect(geheim).not.toContain(KERN_TEXTE.dateienObjektspeicher);
+    expect(geheim.indexOf(KERN_TEXTE.dateienVerschluesselt)).toBe(geheim.indexOf(KERN_TEXTE.dateienImDateisystem) + 1);
+    expect(KERN_TEXTE.dateienImDateisystem).toMatch(/Rz\. 110/);
+    expect(KERN_TEXTE.dateienImDateisystem).not.toMatch(/unter ihrem SHA-256/);
+    // Derselbe Absatz für Dateisystem und Bucket
+    expect(KERN_TEXTE.dateienVerschluesselt).not.toMatch(/Bucket|Objekt/);
+    expect(kernAbschnitt("U", { versiegelt: [], dateien: true }).absaetze).not.toContain(KERN_TEXTE.dateienImDateisystem);
   });
 
   it("lässt Dokumente, Dateien, Rollen und Befunde weg, wenn die App sie nicht kennt", () => {
