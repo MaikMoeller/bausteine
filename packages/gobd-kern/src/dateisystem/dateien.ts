@@ -10,8 +10,9 @@ import { nurAndereSchluessel } from "./auflisten.ts";
 /** Dateien: Besitzer schreibt, die Gruppe liest (etwa ein Backup), andere nichts */
 const DATEI_RECHTE = 0o640;
 /**
- * Ordner, die `speichern` anlegt: für dieselben offen wie die Dateien, schreiben darf nur der Besitzer. Wer in einen
- * Ordner schreiben darf, löscht oder ersetzt die Dateien darin, gleich welche Rechte sie haben.
+ * Ordner, die `speichern` anlegt, auch die Wurzel (ein vorhandener behält seine Rechte): für dieselben offen wie die
+ * Dateien, schreiben darf nur der Besitzer. Wer in einen Ordner schreiben darf, löscht oder ersetzt die Dateien darin,
+ * gleich welche Rechte sie haben.
  */
 const ORDNER_RECHTE = 0o750;
 
@@ -67,12 +68,55 @@ async function ablegen(a: Ablage, sha256: string, name: string, ziel: string, in
     (vorhanden) => istInhalt(a, vorhanden, name, sha256),
     () => false,
   );
-  if (!intakt) await atomarSchreiben(ziel, inhalt());
+  if (!intakt) await atomarSchreiben(a.wurzel(), ziel, inhalt());
 }
 
-async function atomarSchreiben(ziel: string, bytes: Uint8Array): Promise<void> {
+/** Der Ordner und die darüber bis einschließlich `oben`; an der Wurzel des Dateisystems ist Schluss */
+const bisHinauf = (ordner: string, oben: string): string[] =>
+  ordner === oben || dirname(ordner) === ordner ? [ordner] : [ordner, ...bisHinauf(dirname(ordner), oben)];
+
+/** fsync auf einen Ordner lehnt Windows ab (EPERM); dort entfällt er (nur für die Entwicklung unter Windows) */
+async function ordnerSichern(ordner: string): Promise<void> {
+  if (process.platform === "win32") return;
+  const handle = await open(ordner, "r");
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Über der Wurzel gehört ein Ordner nicht unbedingt der App: Darf sie ihn nicht lesen, lässt er sich nicht sichern, und
+ * es geht ohne weiter, wie bei PostgreSQL (`fsync_fname_ext` in `src/backend/storage/file/fd.c`)
+ */
+const ordnerUeberWurzelSichern = (ordner: string) =>
+  ordnerSichern(ordner).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code !== "EACCES") throw error;
+  });
+
+/** Läufe von `wurzelAnlegen`, solange sie laufen */
+const wurzelLaeufe = new Map<string, Promise<void>>();
+
+/**
+ * Legt die Wurzel samt fehlender Ordner darüber an und sichert die Ordner über ihr, in denen dabei ein Eintrag
+ * entsteht. `mkdir` meldet nur dem Aufruf, der anlegt, den obersten neuen Ordner (sonst `undefined`; Node.js, fs.mkdir
+ * mit `recursive`; Bun ebenso): Wer gleichzeitig speichert, wartet deshalb auf denselben Lauf.
+ */
+function wurzelAnlegen(wurzel: string): Promise<void> {
+  const laufend = wurzelLaeufe.get(wurzel);
+  if (laufend) return laufend;
+  const lauf = (async () => {
+    const ersterNeuer = await mkdir(wurzel, { recursive: true, mode: ORDNER_RECHTE });
+    if (ersterNeuer !== undefined) await Promise.all(bisHinauf(dirname(wurzel), dirname(ersterNeuer)).map(ordnerUeberWurzelSichern));
+  })().finally(() => wurzelLaeufe.delete(wurzel));
+  wurzelLaeufe.set(wurzel, lauf);
+  return lauf;
+}
+
+async function atomarSchreiben(wurzel: string, ziel: string, bytes: Uint8Array): Promise<void> {
+  await wurzelAnlegen(wurzel);
   const ordner = dirname(ziel);
-  // Die Rechte gelten für jeden Ordner, der hier entsteht, auch die Wurzel; ein vorhandener behält seine
   await mkdir(ordner, { recursive: true, mode: ORDNER_RECHTE });
   const tmp = `${ziel}.${randomBytes(6).toString("hex")}.tmp`;
   const datei = await open(tmp, "w", DATEI_RECHTE);
@@ -83,14 +127,10 @@ async function atomarSchreiben(ziel: string, bytes: Uint8Array): Promise<void> {
     await datei.close();
   }
   await rename(tmp, ziel);
-  // fsync auf einen Ordner lehnt Windows ab (EPERM); dort entfällt dieser Schritt (nur für die Entwicklung unter Windows)
-  if (process.platform === "win32") return;
-  const handle = await open(ordner, "r");
-  try {
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
+  // Ein neuer Eintrag überlebt einen Absturz erst mit fsync auf seinen Ordner (fsync(2), DESCRIPTION). Gesichert wird
+  // jeder Ordner bis zur Wurzel, nicht nur, was dieser Aufruf anlegt: Ein gleichzeitiger oder abgebrochener Aufruf kann
+  // einen Ordner auf dem Weg angelegt haben, ohne ihn schon gesichert zu haben
+  await Promise.all(bisHinauf(ordner, wurzel).map(ordnerSichern));
 }
 
 export async function laden(a: Ablage, sha256: string): Promise<Buffer> {
