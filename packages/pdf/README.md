@@ -207,8 +207,10 @@ matches; `truncated` says that there may be more.
 | `idleMs` | 60 s | The worker ends without work and frees its memory |
 | `maxWaiting` | 100 jobs | More jobs than one worker gets through: one more than may wait is refused with `busy` |
 
-The worker keeps the last two documents open. A job that hits the memory limit in a worker that served others before
-runs once more in a new worker, with the time limit anew: `memory` means the document exceeds the limit on its own.
+The worker keeps the last two documents open. A document can break MuPDF for all that come after it, so a worker in
+which a job failed is replaced, which takes about a tenth of a second. If it had served others before, the job runs once
+more in a new worker, with the time limit anew: only a document that fails there as well is refused. `crashed` is
+reported at once, without a second try. A broken worker that still gives a wrong result without an error is not noticed.
 
 The memory limit needs `/proc` (Linux) or `ps` on the server. Where neither answers, it does not apply and only the
 time limit ends a job. The reader looks at the memory every 100 ms: a job can pass the limit for a moment before the
@@ -226,7 +228,7 @@ Files that are not PDFs are refused even when they are handed in as one: MuPDF w
   long to remember that belongs with the images and texts the app keeps anyway, under its own keys and for as long as
   it sees fit.
 - **A bound per user**: jobs run one after the other in one worker, and a page that runs into the time limit holds up
-  all behind it for that long. `maxWaiting` bounds how many wait in all; how many of one user may wait is the app's to
+  all behind it for that long, twice that when it gets its second try. `maxWaiting` bounds how many wait in all; how many of one user may wait is the app's to
   say, it knows who asks.
 - **An answer to `busy`** that lets the user try again, such as status 503: it is not a fault of the document.
 - **`reader.close()`** when the app ends: it rejects what is still waiting. The worker itself does not keep the app from
