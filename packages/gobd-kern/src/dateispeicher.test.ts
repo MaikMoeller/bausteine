@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { type Dateispeicher, dateispeicher, type Speichereintrag, sha256Of } from "./dateispeicher.ts";
+import { pruefeErneutesSpeichern, wege } from "./testing/erneut-speichern.ts";
 
 let dir: string;
 beforeEach(async () => {
@@ -36,6 +37,10 @@ describe("dateispeicher", () => {
     const b = await speicher.speichern(new Uint8Array(inhalt));
     expect(b).toBe(a);
     expect(new Uint8Array(await speicher.laden(a))).toEqual(inhalt);
+  });
+
+  it.each(wege)("$weg erneuert die letzte Änderung einer schon liegenden Datei, ohne sie neu zu schreiben", async ({ erneut }) => {
+    await pruefeErneutesSpeichern(dateispeicher({ verzeichnis: () => dir }), inhalt, erneut);
   });
 
   it("meldet eine veränderte Datei beim Lesen als beschädigt, mit der Bezeichnung des Aufrufers", async () => {
