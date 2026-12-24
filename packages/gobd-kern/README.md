@@ -117,7 +117,7 @@ Jeder Speicher listet und entfernt nur die Dateien unter seiner `id`; die eines 
 Ein Bestand zieht so um:
 
 - mit einem Werkzeug wie rclone oder einem für S3: Byte für Byte unter demselben Namen, ohne Schlüssel, verschlüsselt wie unverschlüsselt (unter `ab/abcdef…`);
-- mit `rohLaden` → `rohSpeichern`: unter demselben Schlüssel oder ohne, Byte für Byte und geprüft, zwischen Dateisystem und Bucket in beide Richtungen. `rohLaden` prüft wie `laden`, auch gegen einen falschen Schlüssel; `rohSpeichern` schreibt nur Bytes, die sich mit dem Schlüssel unter dem Namen öffnen lassen und deren Inhalt genau diesen Namen hat, und lässt eine unbeschädigte Datei liegen. Namen anderer Schlüssel und Reste lehnen beide ab;
+- mit `rohLaden` → `rohSpeichern`: unter demselben Schlüssel oder ohne, Byte für Byte und geprüft, zwischen Dateisystem und Bucket in beide Richtungen. `rohLaden` prüft wie `laden`, auch gegen einen falschen Schlüssel; `rohSpeichern` schreibt nur Bytes, die sich mit dem Schlüssel unter dem Namen öffnen lassen und deren Inhalt genau diesen Namen hat, und lässt bei einer unbeschädigten Datei den Inhalt, erneuert aber wie `speichern` ihre letzte Änderung. Namen anderer Schlüssel und Reste lehnen beide ab;
 - mit `laden` → `speichern`: zwischen allen Formen, auch zwischen zwei Schlüsseln; dabei wird jede Datei neu verschlüsselt.
 
 ```ts
